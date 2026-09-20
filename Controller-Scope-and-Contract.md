@@ -1,0 +1,160 @@
+# Egress Gateway Controller: Scope and Contract
+
+> Status: agreed scope and behavioral baseline. Detailed schemas, integration mechanisms, and implementation are pending.
+>
+> This page specifies intended behavior; it does not claim implementation or validation is complete.
+
+## 1. Purpose and scope
+
+The governance boundary is **workload network traffic**. The controller does not need to understand the worker, agent framework, task, model, or application inside a container.
+
+The controller has two basic capabilities:
+
+1. **Manage GatewayProfile resources:** validate ServiceAccount bindings, process governance configuration changes, and drive policy synchronization.
+2. **Extend Pods:** resolve the applicable Profile through the Pod's ServiceAccount during Pod admission, then prepare Gateway components and Istio integration.
+
+The GatewayProfile CustomResourceDefinition (CRD) is registered when the system is installed. The controller manages individual GatewayProfile custom resources (CRs).
+
+| Component | Responsibility |
+|---|---|
+| External workload manager | Owns Pod creation, replacement, and deletion; provisions the ServiceAccount and enrollment resources |
+| Controller | Manages Profile bindings and configuration processing; extends Pods; reconciles enrollment resources it owns; exposes processing and activation status |
+| Istio | Standard proxy injection, workload identity, certificates and rotation, mTLS, and native proxy configuration distribution |
+| OPAL and other configuration transports | Synchronize policies and decision data with their intended consumers |
+| Gateway data plane | Processes traffic, enforces governance rules, and supplies execution and activation evidence |
+| CLI | Installation, inspection, and diagnostics |
+
+The controller does not implement traffic enforcement, worker scheduling, task management, or application lifecycle orchestration.
+
+## 2. Core model: Profile and ServiceAccount
+
+**A Profile is the governance unit. Pods are runtime instances using that configuration.**
+
+```text
+GatewayProfile A <-> ServiceAccount A
+                            ^
+                      Pod 1, Pod 2, ...
+```
+
+- One GatewayProfile binds to one ServiceAccount; one ServiceAccount can be bound to only one GatewayProfile.
+- Multiple Pods may use that ServiceAccount and share the Profile.
+- Pods reference the ServiceAccount through the native `spec.serviceAccountName` field. Resolution includes the Pod namespace, not just the ServiceAccount name.
+- The binding is authoritative. Conflicting Pod declarations or last-writer-wins behavior must not determine profile selection.
+- An enabled Pod cannot proceed with an arbitrary Profile if its binding is missing, invalid, or ambiguous.
+- A CRD does not automatically enforce cross-resource uniqueness. The one-to-one enforcement mechanism remains a detailed design decision.
+
+A Profile is a configuration and association object, not an identity asserted by a request header or label. The data plane associates it with a verified workload identity. Istio uses the ServiceAccount as the Kubernetes workload identity basis.
+
+## 3. Pod input contract: one enabled label
+
+The Pod creator supplies exactly one custom Gateway enrollment input: **the `enabled` label**. The ServiceAccount uses the native Kubernetes field.
+
+Pods do not need additional Gateway labels for Profile, policy version, worker type, or business identity. Callers do not need to provide Istio enrollment labels themselves.
+
+The following is a semantic example, not an apply-ready manifest: the label prefix is not yet selected.
+
+```yaml
+metadata:
+  labels:
+    <prefix>/enabled: "true"
+spec:
+  serviceAccountName: workload-a
+```
+
+Resolution:
+
+```text
+enabled=true
+  -> read Pod namespace and serviceAccountName
+  -> resolve the unique, valid GatewayProfile binding
+  -> validate enrollment prerequisites
+  -> extend the Pod and prepare Istio integration
+```
+
+The controller may inspect native Pod fields for mutation and compatibility checks without requiring callers to duplicate them into custom fields. Pod labels do not carry policy bodies, secrets, arbitrary OPAL URLs, or subscription settings that can widen access.
+
+The full label key and handling of missing, false, malformed, or subsequently changed values remain open. In particular, this page does not finalize how a Pod using a bound ServiceAccount is handled when Gateway is not enabled.
+
+## 4. Standard enrollment flow
+
+1. The external system creates a ServiceAccount.
+2. It creates a GatewayProfile CR bound to that ServiceAccount.
+3. The controller processes the binding and necessary enrollment configuration.
+4. The external system creates a Pod referencing the ServiceAccount with `enabled=true`.
+5. During Pod admission, the controller extends the Pod and coordinates with Istio to enroll it.
+
+The admission boundary is the same whether the Pod is submitted directly or generated by a Deployment, StatefulSet, or another workload controller. Pod lifecycle ownership remains external.
+
+ServiceAccount provisioning, Profile preparation, and Pod creation are distinct stages. They do not require all external side effects to occur synchronously within a ServiceAccount admission request. Exact errors and retry behavior when prerequisites are not ready remain to be designed.
+
+## 5. Profile updates are independent of Pod lifecycle
+
+A Profile is mutable governance configuration, not a snapshot frozen at Pod creation. A Pod can run for ten days while its Profile changes on day two: the new rules reach the data plane without replacing the Pod or upgrading the application's Helm release.
+
+```text
+GatewayProfile update
+  -> controller observes and processes the change
+  -> policy/configuration update is published
+  -> OPAL or the appropriate configuration channel synchronizes it
+  -> corresponding Workload Gateway / Egress Gateway activates it
+```
+
+| Change | Contract |
+|---|---|
+| Rules, conditions, or parameters of supported governance capabilities | Update dynamically without Pod replacement or an application Helm upgrade |
+| Multiple Pods share a ServiceAccount | They share the Profile's updates |
+| A Pod is deleted or replaced | Its Profile is not deleted merely because that instance disappears; a new instance receives current effective policy |
+| Images, containers, volumes, or other injected structure change | Treat separately as deployment/structure changes |
+
+The Profile model needs identity binding, governance configuration, and configuration version semantics. Exact rule fields, CRD schema, status fields, and structural deployment configuration remain open.
+
+A successful CR write, an update notification, and activation in the data plane are different events. The system must expose distinguishable activation information rather than treating a successful Kubernetes write as proof of enforcement.
+
+## 6. Istio and OPAL interaction boundaries
+
+### Istio
+
+The target contract is: callers declare Gateway enrollment; the controller prepares corresponding Istio labels/annotations and integration configuration; Istio provides its native proxy and identity capabilities.
+
+This does not establish an execution-order guarantee between two default Pod webhooks. Kubernetes does not provide a dependable mutating-webhook order. A webhook initially skipped because its selector does not match cannot be assumed to receive its first invocation through `IfNeeded` reinvocation. The integration mechanism still needs design and verification.
+
+Proxy injection alone does not establish every required mTLS, egress, and authorization constraint. The integration design must specify their ownership and activation conditions without requiring Pod creators to understand Istio.
+
+### OPAL
+
+The controller connects Profile changes to synchronization; OPAL synchronizes policies and decision data; the Gateway enforces them.
+
+The Profile-to-OPAL projection, data retrieval interface, change notifications, and activation feedback remain to be defined. Installing OPAL does not automatically make it understand GatewayProfile CRs.
+
+Event-driven synchronization supports near-real-time updates, not instantaneous activation across all consumers. Envoy routing and other proxy configuration use their corresponding configuration channels; they are not assumed to update automatically through OPAL.
+
+## 7. Outside controller scope
+
+- Worker/agent internals, tasks, sessions, models, and local tool execution.
+- Business lifecycle management of Pods or their parent workloads.
+- Rebuilding Pods or triggering Helm upgrades for ordinary Profile rule updates.
+- Reimplementing Istio identity issuance, certificate rotation, or a general traffic proxy.
+- Requiring extra Pod enrollment labels for Profile, policy version, or worker type.
+- Introducing a business database, multi-cluster model, global quota system, or release orchestration system without a separately accepted requirement.
+
+## 8. Detailed design still required
+
+These are unresolved details of this contract, not additional feature commitments:
+
+1. The full `enabled` label key and admission behavior matrix.
+2. GatewayProfile API group/version, resource scope, ServiceAccount reference, and one-to-one enforcement.
+3. Governance fields, version/status semantics, and separation from injected structure.
+4. Reliable Istio injection composition, identity association, and network enrollment configuration.
+5. Profile projection, notifications, recovery, and activation feedback for OPAL and other channels.
+6. Profile/ServiceAccount deletion, recreation, and unbinding while enrolled Pods exist.
+7. Propagation bounds, stale-policy behavior, and effects on existing long-lived connections.
+
+## 9. References
+
+- [Kubernetes custom resources](https://kubernetes.io/docs/concepts/extend-kubernetes/api-extension/custom-resources/)
+- [Admission webhook ordering and idempotence](https://kubernetes.io/docs/concepts/cluster-administration/admission-webhooks-good-practices/#mutating-webhook-ordering-and-idempotence)
+- [Kubernetes webhook reinvocation implementation](https://github.com/kubernetes/apiserver/blob/master/pkg/admission/plugin/webhook/mutating/dispatcher.go)
+- [Istio sidecar injection](https://istio.io/latest/docs/setup/additional-setup/sidecar-injection/)
+- [Istio security](https://istio.io/latest/docs/concepts/security/)
+- [OPAL architecture](https://docs.opal.ac/overview/architecture/)
+- [OPAL design](https://docs.opal.ac/overview/design/)
