@@ -1,0 +1,546 @@
+# GatewayProfile v1alpha1 design schema; not API-server or runtime validated.
+# Runtime contracts: https://github.com/egress-gateway/egress-gateway-controller/wiki/GatewayProfile-CRD-Design
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: gatewayprofiles.gateway.egress-gateway.github.io
+spec:
+  group: gateway.egress-gateway.github.io
+  scope: Namespaced
+  names:
+    plural: gatewayprofiles
+    singular: gatewayprofile
+    kind: GatewayProfile
+    listKind: GatewayProfileList
+    shortNames:
+    - gwp
+  versions:
+  - name: v1alpha1
+    served: true
+    storage: true
+    subresources:
+      status: {}
+    additionalPrinterColumns:
+    - name: ServiceAccount
+      type: string
+      jsonPath: .spec.serviceAccountRef.name
+    - name: Accepted
+      type: string
+      jsonPath: .status.conditions[?(@.type=="Accepted")].status
+    - name: BundleReady
+      type: string
+      jsonPath: .status.conditions[?(@.type=="BundleReady")].status
+    - name: Applied
+      type: string
+      jsonPath: .status.conditions[?(@.type=="Applied")].status
+    - name: Age
+      type: date
+      jsonPath: .metadata.creationTimestamp
+    schema:
+      openAPIV3Schema:
+        type: object
+        description: Associates a ServiceAccount with baseline network restrictions and a gateway-only OPA bundle.
+        required:
+        - spec
+        properties:
+          apiVersion:
+            type: string
+          kind:
+            type: string
+          metadata:
+            type: object
+          spec:
+            type: object
+            description: Desired binding, baseline restrictions, and gateway-only policy artifact.
+            required:
+            - serviceAccountRef
+            - workloadPolicy
+            - egressBundle
+            properties:
+              serviceAccountRef:
+                type: object
+                description: Immutable binding to one ServiceAccount. Existence and one-to-one uniqueness require
+                  runtime enforcement.
+                required:
+                - name
+                properties:
+                  name:
+                    type: string
+                    description: ServiceAccount name in the same namespace as this Profile.
+                    minLength: 1
+                    maxLength: 253
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                x-kubernetes-validations:
+                - rule: self == oldSelf
+                  message: The ServiceAccount binding is immutable.
+              workloadPolicy:
+                type: object
+                description: Structured, side-effect-free baseline restrictions compiled into a workload bundle.
+                  An empty object adds no baseline restrictions; gateway authorization still applies.
+                properties:
+                  hostDenylist:
+                    type: array
+                    description: Reject a request if its normalized forwarding target matches any entry.
+                    minItems: 1
+                    maxItems: 256
+                    items:
+                      type: object
+                      description: DNS hostname matcher. Does not identify all IP addresses behind the name.
+                      required:
+                      - type
+                      - value
+                      properties:
+                        type:
+                          type: string
+                          description: Exact matches one DNS name. DomainSuffix matches that name and its subdomains.
+                          enum:
+                          - Exact
+                          - DomainSuffix
+                        value:
+                          type: string
+                          description: Lowercase DNS name in ASCII/IDNA A-label form, without scheme, port, trailing
+                            dot, or wildcard.
+                          minLength: 1
+                          maxLength: 253
+                          pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$
+                          not:
+                            pattern: ^[0-9]+([.][0-9]+){3}$
+                    x-kubernetes-list-type: map
+                    x-kubernetes-list-map-keys:
+                    - type
+                    - value
+                  requestConstraints:
+                    type: array
+                    description: Reject if any matching constraint fails. Order does not affect the decision.
+                    minItems: 1
+                    maxItems: 128
+                    items:
+                      type: object
+                      description: A scoped request constraint, not a global endpoint allowlist or arbitrary protocol
+                        parser.
+                      required:
+                      - name
+                      - match
+                      - require
+                      properties:
+                        name:
+                          type: string
+                          description: Unique stable rule identifier used in diagnostics; it does not affect priority.
+                          minLength: 1
+                          maxLength: 63
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                        match:
+                          type: object
+                          description: Exactly one protocol selector. Dimensions are ANDed; alternatives within
+                            each list are ORed.
+                          required:
+                          - hosts
+                          properties:
+                            hosts:
+                              type: array
+                              description: Match any listed host. Required protocol visibility must be established
+                                before declaring a protocol-specific scope unmatched.
+                              minItems: 1
+                              maxItems: 32
+                              items:
+                                type: object
+                                description: DNS hostname matcher. Does not identify all IP addresses behind the
+                                  name.
+                                required:
+                                - type
+                                - value
+                                properties:
+                                  type:
+                                    type: string
+                                    description: Exact matches one DNS name. DomainSuffix matches that name and
+                                      its subdomains.
+                                    enum:
+                                    - Exact
+                                    - DomainSuffix
+                                  value:
+                                    type: string
+                                    description: Lowercase DNS name in ASCII/IDNA A-label form, without scheme,
+                                      port, trailing dot, or wildcard.
+                                    minLength: 1
+                                    maxLength: 253
+                                    pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$
+                                    not:
+                                      pattern: ^[0-9]+([.][0-9]+){3}$
+                              x-kubernetes-list-type: map
+                              x-kubernetes-list-map-keys:
+                              - type
+                              - value
+                            http:
+                              type: object
+                              description: HTTP request scope, including an HTTP-visible gRPC carrier when it matches.
+                                An empty object matches all inspectable HTTP requests at the selected hosts.
+                              properties:
+                                methods:
+                                  type: array
+                                  description: Match any listed method. Omission means all methods.
+                                  minItems: 1
+                                  maxItems: 16
+                                  items:
+                                    type: string
+                                    description: Exact, case-sensitive uppercase HTTP method token.
+                                    minLength: 1
+                                    maxLength: 32
+                                    pattern: ^[!#$%&'*+.^_`|~0-9A-Z-]+$
+                                  x-kubernetes-list-type: set
+                                paths:
+                                  type: array
+                                  description: Match any listed path. Omission means all paths. No glob, regex,
+                                    or prefix matches.
+                                  minItems: 1
+                                  maxItems: 64
+                                  items:
+                                    type: string
+                                    description: Exact normalized path without a query or fragment.
+                                    minLength: 1
+                                    maxLength: 2048
+                                    pattern: ^/[^?#\s]*$
+                                  x-kubernetes-list-type: set
+                            grpc:
+                              type: object
+                              description: A gRPC invocation scope. The adapter must identify the protocol and service/method
+                                correctly.
+                              required:
+                              - service
+                              properties:
+                                service:
+                                  type: string
+                                  description: Exact case-sensitive fully qualified protobuf service name.
+                                  minLength: 1
+                                  maxLength: 256
+                                  pattern: ^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$
+                                methods:
+                                  type: array
+                                  description: Omission matches all methods of the named service. No implicit support
+                                    for streaming payload inspection.
+                                  minItems: 1
+                                  maxItems: 64
+                                  items:
+                                    type: string
+                                    description: Exact case-sensitive RPC method name, not an HTTP verb.
+                                    minLength: 1
+                                    maxLength: 128
+                                    pattern: ^[A-Za-z_][A-Za-z0-9_]*$
+                                  x-kubernetes-list-type: set
+                          oneOf:
+                          - required:
+                            - http
+                          - required:
+                            - grpc
+                        decode:
+                          type: object
+                          description: Decoder configuration. Required when any requirement reads Payload.
+                          required:
+                          - format
+                          properties:
+                            format:
+                              type: string
+                              description: Payload encoding, distinct from the request protocol. Protobuf requires
+                                a gRPC scope in this schema.
+                              enum:
+                              - JSON
+                              - Protobuf
+                            descriptorSet:
+                              type: object
+                              description: Pinned binary FileDescriptorSet including imports. This is not an OPA
+                                bundle.
+                              required:
+                              - url
+                              - digest
+                              properties:
+                                url:
+                                  type: string
+                                  description: HTTPS artifact URL. The retrieval component validates URL structure
+                                    and access.
+                                  minLength: 1
+                                  maxLength: 2048
+                                  format: uri
+                                  pattern: ^https://[^\s]+$
+                                digest:
+                                  type: string
+                                  description: SHA-256 of the exact downloaded artifact bytes.
+                                  pattern: ^sha256:[0-9a-f]{64}$
+                              x-kubernetes-map-type: atomic
+                          oneOf:
+                          - properties:
+                              format:
+                                enum:
+                                - JSON
+                            not:
+                              required:
+                              - descriptorSet
+                          - properties:
+                              format:
+                                enum:
+                                - Protobuf
+                            required:
+                            - descriptorSet
+                        require:
+                          type: array
+                          description: All requirements must pass. Order has no priority semantics. This list is
+                            replaced as a unit.
+                          minItems: 1
+                          maxItems: 32
+                          items:
+                            type: object
+                            description: Missing selections never satisfy a requirement, including NotIn.
+                            required:
+                            - source
+                            - operator
+                            properties:
+                              source:
+                                type: string
+                                description: Select a decoded payload field, HTTP header/query parameter, or gRPC
+                                  metadata value.
+                                enum:
+                                - Payload
+                                - Header
+                                - Query
+                                - GRPCMetadata
+                              pointer:
+                                type: string
+                                description: Nonempty RFC 6901 pointer into the canonical decoded payload; only
+                                  valid for Payload.
+                                minLength: 1
+                                maxLength: 512
+                                pattern: ^(/([^~/]|~[01])*)+$
+                              name:
+                                type: string
+                                description: Attribute name; only valid for Header, Query, or GRPCMetadata. Header/metadata
+                                  key conventions are validated by the integration.
+                                minLength: 1
+                                maxLength: 256
+                              operator:
+                                type: string
+                                description: In/NotIn require present string values; Exists requires a present,
+                                  non-null selection. All requirements are conjunctive.
+                                enum:
+                                - In
+                                - NotIn
+                                - Exists
+                              values:
+                                type: array
+                                description: Nonempty comparison set for In/NotIn; forbidden for Exists.
+                                minItems: 1
+                                maxItems: 128
+                                items:
+                                  type: string
+                                  description: Exact case-sensitive comparison value; no type coercion.
+                                  maxLength: 256
+                                x-kubernetes-list-type: set
+                            allOf:
+                            - oneOf:
+                              - properties:
+                                  source:
+                                    enum:
+                                    - Payload
+                                required:
+                                - pointer
+                                not:
+                                  required:
+                                  - name
+                              - properties:
+                                  source:
+                                    enum:
+                                    - Header
+                                    - Query
+                                    - GRPCMetadata
+                                required:
+                                - name
+                                not:
+                                  required:
+                                  - pointer
+                            - oneOf:
+                              - properties:
+                                  operator:
+                                    enum:
+                                    - In
+                                    - NotIn
+                                required:
+                                - values
+                              - properties:
+                                  operator:
+                                    enum:
+                                    - Exists
+                                not:
+                                  required:
+                                  - values
+                          x-kubernetes-list-type: atomic
+                      allOf:
+                      - anyOf:
+                        - required:
+                          - decode
+                        - properties:
+                            require:
+                              items:
+                                properties:
+                                  source:
+                                    enum:
+                                    - Header
+                                    - Query
+                                    - GRPCMetadata
+                      - anyOf:
+                        - properties:
+                            match:
+                              required:
+                              - grpc
+                        - properties:
+                            decode:
+                              properties:
+                                format:
+                                  enum:
+                                  - JSON
+                      - anyOf:
+                        - properties:
+                            match:
+                              required:
+                              - http
+                            require:
+                              items:
+                                properties:
+                                  source:
+                                    enum:
+                                    - Payload
+                                    - Header
+                                    - Query
+                        - properties:
+                            match:
+                              required:
+                              - grpc
+                            require:
+                              items:
+                                properties:
+                                  source:
+                                    enum:
+                                    - Payload
+                                    - GRPCMetadata
+                      - anyOf:
+                        - properties:
+                            match:
+                              required:
+                              - http
+                        - properties:
+                            decode:
+                              properties:
+                                format:
+                                  enum:
+                                  - Protobuf
+                    x-kubernetes-list-type: map
+                    x-kubernetes-list-map-keys:
+                    - name
+              egressBundle:
+                type: object
+                description: Externally published policy bundle loaded only at the Egress Gateway. Its decision
+                  cannot override a baseline rejection.
+                required:
+                - url
+                - digest
+                properties:
+                  url:
+                    type: string
+                    description: HTTPS URL of a gzip-compressed OPA bundle. Retrieval support and access are validated
+                      by the fetching component.
+                    minLength: 1
+                    maxLength: 2048
+                    format: uri
+                    pattern: ^https://[^\s]+$
+                  digest:
+                    type: string
+                    description: SHA-256 of the exact downloaded archive bytes, not a Git SHA or manifest revision.
+                    pattern: ^sha256:[0-9a-f]{64}$
+                x-kubernetes-map-type: atomic
+          status:
+            type: object
+            description: Controller-owned observations, updated through the status subresource. Publication is not
+              data-plane activation.
+            properties:
+              observedGeneration:
+                type: integer
+                format: int64
+                minimum: 0
+                description: Latest Profile generation processed by the controller; does not imply acceptance or
+                  activation.
+              workloadBundle:
+                type: object
+                description: Latest successfully published generated workload bundle. May describe an older generation
+                  while a new one is being processed.
+                required:
+                - url
+                - digest
+                - observedGeneration
+                properties:
+                  url:
+                    type: string
+                    description: HTTPS URL of a gzip-compressed OPA bundle. Retrieval support and access are validated
+                      by the fetching component.
+                    minLength: 1
+                    maxLength: 2048
+                    format: uri
+                    pattern: ^https://[^\s]+$
+                  digest:
+                    type: string
+                    description: SHA-256 of the exact downloaded archive bytes, not a Git SHA or manifest revision.
+                    pattern: ^sha256:[0-9a-f]{64}$
+                  observedGeneration:
+                    type: integer
+                    format: int64
+                    minimum: 0
+                    description: Profile generation whose workloadPolicy is represented by this generated artifact.
+                      Read with the conditions for that generation.
+                x-kubernetes-map-type: atomic
+              conditions:
+                type: array
+                description: 'Accepted: configuration/binding accepted. BundleReady: generated artifact published.
+                  Applied: current policy active at the defined consumer set, supported by feedback.'
+                minItems: 0
+                maxItems: 32
+                items:
+                  type: object
+                  required:
+                  - type
+                  - status
+                  - observedGeneration
+                  - lastTransitionTime
+                  - reason
+                  - message
+                  properties:
+                    type:
+                      type: string
+                      description: Condition type, including Accepted, BundleReady, and Applied. Additional types
+                        may be introduced.
+                      minLength: 1
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z]([A-Za-z0-9_.-]*[A-Za-z0-9_])?$
+                    status:
+                      type: string
+                      description: Observed condition status. Unknown is not success.
+                      enum:
+                      - 'True'
+                      - 'False'
+                      - Unknown
+                    observedGeneration:
+                      type: integer
+                      format: int64
+                      minimum: 0
+                      description: Profile generation on which this condition is based.
+                    lastTransitionTime:
+                      type: string
+                      description: Time the condition status last changed, not a timestamp for every reconciliation.
+                      format: date-time
+                    reason:
+                      type: string
+                      description: Machine-readable reason for this observation.
+                      minLength: 1
+                      maxLength: 1024
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                    message:
+                      type: string
+                      description: Human-readable explanation. Must not contain credentials or request bodies.
+                      maxLength: 32768
+                x-kubernetes-list-type: map
+                x-kubernetes-list-map-keys:
+                - type

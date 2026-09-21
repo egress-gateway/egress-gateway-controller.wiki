@@ -1,0 +1,67 @@
+# Design example: replace all URLs and digests with real matching artifacts.
+# gRPC payload checks require a verified descriptor and a compatible runtime adapter.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: workload-a
+  namespace: default
+---
+apiVersion: gateway.egress-gateway.github.io/v1alpha1
+kind: GatewayProfile
+metadata:
+  name: workload-a-profile
+  namespace: default
+spec:
+  serviceAccountRef:
+    name: workload-a
+  workloadPolicy:
+    hostDenylist:
+    - type: Exact
+      value: blocked.example.com
+    - type: DomainSuffix
+      value: restricted.example.org
+    requestConstraints:
+    - name: restrict-llm-model
+      match:
+        hosts:
+        - type: Exact
+          value: llm.example.com
+        http:
+          methods:
+          - POST
+          paths:
+          - /v1/chat/completions
+          - /v1/responses
+      decode:
+        format: JSON
+      require:
+      - source: Payload
+        pointer: /model
+        operator: In
+        values:
+        - model-small
+        - model-large
+    - name: restrict-grpc-model
+      match:
+        hosts:
+        - type: Exact
+          value: inference.example.com
+        grpc:
+          service: inference.v1.InferenceService
+          methods:
+          - Generate
+      decode:
+        format: Protobuf
+        descriptorSet:
+          url: https://policies.example.com/inference/v1/descriptors.pb
+          digest: sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789
+      require:
+      - source: Payload
+        pointer: /model
+        operator: In
+        values:
+        - model-small
+        - model-large
+  egressBundle:
+    url: https://policies.example.com/workload-a/egress-v12.tar.gz
+    digest: sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
