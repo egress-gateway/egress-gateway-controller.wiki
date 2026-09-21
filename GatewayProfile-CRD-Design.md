@@ -1,6 +1,6 @@
 # GatewayProfile CRD Design
 
-> Status: agreed design direction; API schema and integration details are pending. The examples are illustrative, not installable manifests.
+> Status: agreed design direction; API schema and integration details are pending. The examples are illustrative templates, not a released or Kubernetes API-server-validated API.
 >
 > Related: [Controller Scope and Contract](Controller-Scope-and-Contract).
 
@@ -148,6 +148,194 @@ A successful Kubernetes write, controller reconciliation, notification delivery,
 
 These are details to resolve before implementation, not additional features already selected.
 
+## 9. Complete YAML examples
+
+These examples make the proposed schema concrete without finalizing the open decisions above. They use the placeholder API group `gateway.example.com`, version `v1alpha1`, namespaced Profiles, same-namespace ServiceAccount references, immutable ServiceAccount bindings, and HTTPS-only bundle URLs. Replace the example bundle URL and digest with a real matching artifact.
+
+### 9.1 CustomResourceDefinition
+
+The CRD declares the resource schema, field validation, the status subresource, and additional `kubectl get` columns. It does not deploy a controller, OPA, Envoy, or Istio integration.
+
+```yaml
+# Illustrative API: group, HTTPS-only URLs, and immutable SA binding are proposals.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: gatewayprofiles.gateway.example.com
+spec:
+  group: gateway.example.com
+  scope: Namespaced
+  names:
+    plural: gatewayprofiles
+    singular: gatewayprofile
+    kind: GatewayProfile
+    listKind: GatewayProfileList
+    shortNames:
+      - gwp
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: ServiceAccount
+          type: string
+          jsonPath: .spec.serviceAccountRef.name
+        - name: Accepted
+          type: string
+          jsonPath: '.status.conditions[?(@.type=="Accepted")].status'
+        - name: Applied
+          type: string
+          jsonPath: '.status.conditions[?(@.type=="Applied")].status'
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          description: Binds a ServiceAccount to a pinned OPA authorization bundle.
+          required:
+            - spec
+          properties:
+            apiVersion:
+              type: string
+            kind:
+              type: string
+            metadata:
+              type: object
+            spec:
+              type: object
+              required:
+                - serviceAccountRef
+                - bundle
+              properties:
+                serviceAccountRef:
+                  type: object
+                  description: Immutable reference to a ServiceAccount in this Profile's namespace.
+                  required:
+                    - name
+                  x-kubernetes-validations:
+                    - rule: self == oldSelf
+                      message: The ServiceAccount binding is immutable.
+                  properties:
+                    name:
+                      type: string
+                      minLength: 1
+                      maxLength: 253
+                      pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'
+                      description: Name of the ServiceAccount in the same namespace.
+                bundle:
+                  type: object
+                  description: Desired complete OPA authorization bundle; this reference may be updated.
+                  required:
+                    - url
+                    - digest
+                  properties:
+                    url:
+                      type: string
+                      minLength: 1
+                      maxLength: 2048
+                      pattern: '^https://[^\s]+$'
+                      description: HTTPS download URL. The integration also validates URL structure and retrieval support.
+                    digest:
+                      type: string
+                      pattern: '^sha256:[0-9a-f]{64}$'
+                      description: SHA-256 of the downloaded archive bytes; verified by the bundle-loading integration.
+            status:
+              type: object
+              description: Controller observations; never proof of activation without data-plane feedback.
+              properties:
+                observedGeneration:
+                  type: integer
+                  format: int64
+                  minimum: 0
+                  description: Most recent Profile generation processed by the controller, whether successful or not.
+                conditions:
+                  type: array
+                  description: Accepted describes configuration acceptance; Applied requires defined data-plane activation evidence.
+                  x-kubernetes-list-type: map
+                  x-kubernetes-list-map-keys:
+                    - type
+                  items:
+                    type: object
+                    required:
+                      - type
+                      - status
+                      - observedGeneration
+                      - lastTransitionTime
+                      - reason
+                      - message
+                    properties:
+                      type:
+                        type: string
+                        minLength: 1
+                        maxLength: 316
+                        pattern: '^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z]([A-Za-z0-9_.-]*[A-Za-z0-9_])?$'
+                      status:
+                        type: string
+                        enum:
+                          - "True"
+                          - "False"
+                          - "Unknown"
+                      observedGeneration:
+                        type: integer
+                        format: int64
+                        minimum: 0
+                        description: Profile generation on which this condition is based.
+                      lastTransitionTime:
+                        type: string
+                        format: date-time
+                      reason:
+                        type: string
+                        minLength: 1
+                        maxLength: 1024
+                        pattern: '^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$'
+                      message:
+                        type: string
+                        maxLength: 32768
+```
+
+### 9.2 ServiceAccount and GatewayProfile
+
+Create the ServiceAccount before its Profile. The example uses the existing `default` namespace. `metadata.name` and `metadata.namespace` are standard Kubernetes fields identifying each resource; the Profile and ServiceAccount names do not have to match. The Profile's `spec.serviceAccountRef.name` establishes the association.
+
+For a namespaced resource, a manifest may omit `metadata.namespace` when the namespace is supplied by the request, for example through `kubectl -n team-a`. The resolved Profile namespace is also used to resolve the ServiceAccount reference in this design.
+
+```yaml
+# Create this example in an existing namespace.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: workload-a
+  namespace: default
+---
+apiVersion: gateway.example.com/v1alpha1
+kind: GatewayProfile
+metadata:
+  name: workload-a
+  namespace: default
+spec:
+  serviceAccountRef:
+    name: workload-a
+  bundle:
+    url: https://policies.example.com/workload-a/v12/bundle.tar.gz
+    # Replace the sample URL and digest with a real matching artifact.
+    digest: sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+```
+
+### 9.3 Status and validation boundaries
+
+Users submit the desired configuration in `spec`. The controller writes observations through `/status`:
+
+- `Accepted` describes acceptance of the Profile configuration and binding, not successful bundle loading.
+- `Applied` may report success only with activation evidence for the defined data-plane consumer set. Its aggregation and feedback contract is still pending.
+- Each condition carries its own `observedGeneration`; the top-level field reports overall controller processing progress and is not proof of enforcement.
+
+The schema validates the digest's syntax, not the downloaded content. Its URL pattern performs only a basic HTTPS/non-whitespace check. URL structure and retrieval support are checked by the integration. ServiceAccount existence and one-to-one binding require controller/admission behavior; cross-resource uniqueness cannot be established by the local schema or CEL rule shown here. The CEL rule only makes the reference immutable on update.
+
+The source examples were parsed as YAML and checked for selected field consistency, including the example digest format, API group/version, and presence of the status subresource. They have not been submitted to a Kubernetes API server; structural-schema acceptance, CEL validation, and runtime behavior remain unverified.
+
 ## References
 
 - [Kubernetes custom resources](https://kubernetes.io/docs/concepts/extend-kubernetes/api-extension/custom-resources/)
@@ -156,3 +344,5 @@ These are details to resolve before implementation, not additional features alre
 - [OPA-Envoy plugin](https://www.openpolicyagent.org/docs/envoy)
 - [Istio external authorization](https://istio.io/latest/docs/tasks/security/authorization/authz-custom/)
 - [OPAL API bundle source](https://docs.opal.ac/tutorials/track_an_api_bundle_server/)
+- [Kubernetes CRD validation and status subresources](https://kubernetes.io/docs/tasks/extend-kubernetes/custom-resources/custom-resource-definitions/)
+- [Kubernetes API conventions](https://github.com/kubernetes/community/blob/master/contributors/devel/sig-architecture/api-conventions.md)
